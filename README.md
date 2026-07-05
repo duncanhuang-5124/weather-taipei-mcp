@@ -29,15 +29,49 @@ MCP(Model Context Protocol)是一套讓 AI 助理能「呼叫外部工具」的�
 
 ---
 
+## 架構示意圖
+
+整體運作流程:你用自然語言問 Claude,Claude 透過 MCP 協定呼叫本伺服器的工具,
+伺服器再去 Open-Meteo 拿即時資料,格式化後一路回傳給你。
+
+```mermaid
+flowchart LR
+    U(["👤 使用者"]) -->|"問：中山區會下雨嗎？"| C["Claude 桌面版<br/>(MCP Host)"]
+    C -->|"回答"| U
+    C <-->|"MCP 協定 / stdio"| S
+
+    subgraph S ["weather-taipei MCP Server"]
+        direction TB
+        T1["get_zhongshan_weather<br/>中山區天氣"]
+        T2["get_weather_by_city<br/>各縣市天氣"]
+        T3["get_weather_by_coords<br/>經緯度天氣"]
+        T4["get_hourly_rain<br/>逐小時降雨"]
+    end
+
+    S -->|"HTTPS 查詢"| A[("🌤️ Open-Meteo API")]
+    A -->|"天氣 JSON"| S
+```
+
+> GitHub 會自動把上面的 `mermaid` 區塊渲染成圖。若在不支援 Mermaid 的檢視器,
+> 它會以文字方式呈現,內容一樣看得懂。
+
+---
+
 ## 提供的工具(Tools)
 
 | 工具名稱 | 參數 | 功能 |
 |----------|------|------|
 | `get_zhongshan_weather` | 無 | 回報台北市中山區「目前天氣」＋「未來 3 天預報」 |
+| `get_weather_by_city` | `city` | 用**台灣縣市名稱**查天氣(台北、台中、高雄、宜蘭…,支援關鍵字) |
 | `get_weather_by_coords` | `latitude`, `longitude` | 依經緯度查任一地點的天氣＋未來 3 天預報 |
+| `get_hourly_rain` | `city`, `hours` | **逐小時降雨**:未來數小時(1~48)的雨量與降雨機率 |
 
 回報內容包含:天氣狀況(中文)、溫度、體感溫度、相對濕度、降雨量、風速,
-以及未來三天的高低溫與降雨機率。
+以及未來三天的高低溫與降雨機率;逐小時降雨則列出每小時的雨量與降雨機率。
+
+支援的縣市:台北市中山區、台北市、新北市、基隆市、桃園市、新竹市/縣、苗栗縣、
+台中市、彰化縣、南投縣、雲林縣、嘉義市/縣、台南市、高雄市、屏東縣、宜蘭縣、
+花蓮縣、台東縣、澎湖縣、金門縣、連江縣。
 
 **輸出範例:**
 
@@ -53,6 +87,20 @@ MCP(Model Context Protocol)是一套讓 AI 助理能「呼叫外部工具」的�
   2026-07-05：毛毛雨（中），26.7~33.3°C，降雨機率 99%
   2026-07-06：毛毛雨（中），25.9~34.1°C，降雨機率 69%
   2026-07-07：雷雨，25.1~32.8°C，降雨機率 97%
+```
+
+**逐小時降雨範例(`get_hourly_rain`):**
+
+```
+📍 台北市中山區 未來 6 小時逐小時降雨
+  17:00　0.1 mm　降雨機率 98%  ☔
+  18:00　0.1 mm　降雨機率 90%  ☔
+  19:00　0.0 mm　降雨機率 77%
+  20:00　0.1 mm　降雨機率 63%  ☔
+  21:00　0.0 mm　降雨機率 48%
+  22:00　0.0 mm　降雨機率 33%
+
+這段期間預估總雨量約 0.3 mm。
 ```
 
 ---
@@ -120,10 +168,36 @@ params = {
 }
 ```
 
-### 5. 用 `@mcp.tool()` 把函式變成 AI 可呼叫的工具
+### 5. 縣市名稱查座標 & 逐小時降雨
+
+為了支援「用縣市名稱查天氣」,程式內建一份台灣各縣市的座標表 `TAIWAN_LOCATIONS`,
+再用 `resolve_location()` 把名稱對應到座標(支援關鍵字,例如「高雄」→「高雄市」):
+
+```python
+def resolve_location(name: str) -> tuple[float, float, str] | None:
+    if name in TAIWAN_LOCATIONS:
+        lat, lon = TAIWAN_LOCATIONS[name]
+        return lat, lon, name
+    for key, (lat, lon) in TAIWAN_LOCATIONS.items():
+        if name and name in key:          # 部分關鍵字也能對應
+            return lat, lon, key
+    return None
+```
+
+逐小時降雨 `fetch_hourly_rain()` 則向 API 要 `hourly=precipitation,precipitation_probability`,
+再從「現在」這個時間點往後取 N 小時:
+
+```python
+now = data.get("current", {}).get("time", "")
+start = next((i for i, t in enumerate(times) if t >= now), 0)  # 只看未來時段
+for i in range(start, start + hours):
+    ...  # 印出每小時的雨量與降雨機率
+```
+
+### 6. 用 `@mcp.tool()` 把函式變成 AI 可呼叫的工具
 
 只要在函式上加 `@mcp.tool()`,它就會被登錄為工具;函式的 docstring 會成為
-AI 看到的「工具說明」,所以描述要寫清楚:
+AI 看到的「工具說明」,所以描述要寫清楚。本專案共登錄四個工具:
 
 ```python
 @mcp.tool()
@@ -132,9 +206,19 @@ async def get_zhongshan_weather() -> str:
     return await fetch_weather(ZHONGSHAN_LAT, ZHONGSHAN_LON, "台北市中山區")
 
 @mcp.tool()
+async def get_weather_by_city(city: str) -> str:
+    """用台灣縣市名稱查詢天氣與未來 3 天預報。"""
+    ...
+
+@mcp.tool()
 async def get_weather_by_coords(latitude: float, longitude: float) -> str:
     """依經緯度取得任一地點的天氣與未來 3 天預報。"""
-    return await fetch_weather(latitude, longitude, f"座標 ({latitude}, {longitude})")
+    ...
+
+@mcp.tool()
+async def get_hourly_rain(city: str = "台北市中山區", hours: int = 12) -> str:
+    """取得台灣某地未來數小時的逐小時降雨（雨量與降雨機率）。"""
+    ...
 ```
 
 最後用 stdio 方式啟動,讓 Claude 桌面版能連上:
@@ -173,6 +257,13 @@ if __name__ == "__main__":
 
 存檔後**完全關閉並重開** Claude 桌面版,再於對話中詢問天氣即可。
 可參考本專案的 `claude_desktop_config.sample.json`。
+
+設定完成後,可以這樣問 Claude:
+
+- 「中山區現在天氣如何?」→ `get_zhongshan_weather`
+- 「台中市未來三天會下雨嗎?」→ `get_weather_by_city`
+- 「中山區未來 6 小時會下雨嗎?」→ `get_hourly_rain`
+- 「幫我查緯度 24.15、經度 120.67 的天氣」→ `get_weather_by_coords`
 
 ### 3. 不透過 Claude、直接用指令測試
 
