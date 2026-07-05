@@ -1,0 +1,117 @@
+"""台北市中山區 天氣回報 MCP Server
+
+改寫自 MCP 官方教學（https://modelcontextprotocol.io/docs/develop/build-server）。
+官方範例用美國氣象局 API（只能查美國），這裡改用免費、免金鑰、支援全球的
+Open-Meteo API，讓它可以查到台灣台北市中山區的天氣。
+"""
+
+from typing import Any
+
+import httpx
+from mcp.server.fastmcp import FastMCP
+
+# 初始化 MCP server
+mcp = FastMCP("weather-taipei")
+
+# 常數
+OPEN_METEO_BASE = "https://api.open-meteo.com/v1/forecast"
+USER_AGENT = "weather-taipei-app/1.0"
+
+# 台北市中山區大約座標
+ZHONGSHAN_LAT = 25.0637
+ZHONGSHAN_LON = 121.5265
+
+# WMO 天氣代碼 → 中文描述
+WEATHER_CODES = {
+    0: "晴天", 1: "大致晴朗", 2: "局部多雲", 3: "陰天",
+    45: "有霧", 48: "凍霧",
+    51: "毛毛雨（小）", 53: "毛毛雨（中）", 55: "毛毛雨（大）",
+    56: "凍毛雨（小）", 57: "凍毛雨（大）",
+    61: "小雨", 63: "中雨", 65: "大雨",
+    66: "凍雨（小）", 67: "凍雨（大）",
+    71: "小雪", 73: "中雪", 75: "大雪", 77: "雪粒",
+    80: "陣雨（小）", 81: "陣雨（中）", 82: "陣雨（大）",
+    85: "陣雪（小）", 86: "陣雪（大）",
+    95: "雷雨", 96: "雷雨夾冰雹（小）", 99: "雷雨夾冰雹（大）",
+}
+
+
+def describe_code(code: int) -> str:
+    """把 WMO 天氣代碼轉成中文。"""
+    return WEATHER_CODES.get(code, f"未知天氣（代碼 {code}）")
+
+
+async def make_request(params: dict[str, Any]) -> dict[str, Any] | None:
+    """對 Open-Meteo API 發出請求，並做基本錯誤處理。"""
+    headers = {"User-Agent": USER_AGENT}
+    async with httpx.AsyncClient() as client:
+        try:
+            resp = await client.get(OPEN_METEO_BASE, params=params,
+                                    headers=headers, timeout=30.0)
+            resp.raise_for_status()
+            return resp.json()
+        except Exception:
+            return None
+
+
+async def fetch_weather(lat: float, lon: float, place: str) -> str:
+    """查詢並格式化某地目前天氣與未來 3 天預報。"""
+    params = {
+        "latitude": lat,
+        "longitude": lon,
+        "timezone": "Asia/Taipei",
+        "current": ("temperature_2m,relative_humidity_2m,apparent_temperature,"
+                    "precipitation,weather_code,wind_speed_10m"),
+        "daily": ("weather_code,temperature_2m_max,temperature_2m_min,"
+                  "precipitation_probability_max"),
+        "forecast_days": 3,
+    }
+    data = await make_request(params)
+    if not data or "current" not in data:
+        return f"無法取得 {place} 的天氣資料，請稍後再試。"
+
+    c = data["current"]
+    lines = [
+        f"📍 {place} 目前天氣（{c.get('time', '')}）",
+        f"天氣狀況：{describe_code(c.get('weather_code', -1))}",
+        f"溫度：{c.get('temperature_2m')}°C（體感 {c.get('apparent_temperature')}°C）",
+        f"相對濕度：{c.get('relative_humidity_2m')}%",
+        f"降雨量：{c.get('precipitation')} mm",
+        f"風速：{c.get('wind_speed_10m')} km/h",
+    ]
+
+    daily = data.get("daily")
+    if daily and daily.get("time"):
+        lines.append("")
+        lines.append("未來 3 天預報：")
+        for i, day in enumerate(daily["time"]):
+            desc = describe_code(daily["weather_code"][i])
+            tmax = daily["temperature_2m_max"][i]
+            tmin = daily["temperature_2m_min"][i]
+            pop = daily["precipitation_probability_max"][i]
+            lines.append(f"  {day}：{desc}，{tmin}~{tmax}°C，降雨機率 {pop}%")
+
+    return "\n".join(lines)
+
+
+@mcp.tool()
+async def get_zhongshan_weather() -> str:
+    """取得台灣台北市中山區目前的天氣與未來 3 天預報。"""
+    return await fetch_weather(ZHONGSHAN_LAT, ZHONGSHAN_LON, "台北市中山區")
+
+
+@mcp.tool()
+async def get_weather_by_coords(latitude: float, longitude: float) -> str:
+    """依經緯度取得任一地點的天氣與未來 3 天預報。
+
+    Args:
+        latitude: 緯度（例如台北約 25.06）
+        longitude: 經度（例如台北約 121.53）
+    """
+    place = f"座標 ({latitude}, {longitude})"
+    return await fetch_weather(latitude, longitude, place)
+
+
+if __name__ == "__main__":
+    # 以 stdio 方式執行，供 Claude 桌面版等 MCP host 連線
+    mcp.run(transport="stdio")

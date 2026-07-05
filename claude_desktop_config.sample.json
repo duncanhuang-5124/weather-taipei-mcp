@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "weather-taipei": {
+      "command": "python",
+      "args": [
+        "C:/請改成你的實際路徑/weather-taipei/weather_taipei.py"
+      ]
+    }
+  }
+}
